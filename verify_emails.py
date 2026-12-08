@@ -425,20 +425,28 @@ def probe_catch_all(domain, mx_hosts, sender, sender_domain, timeout, use_startt
 
 
 def smtp_check_shard(mx_hosts, emails, sender, sender_domain, timeout, delay, use_starttls,
-                      rate_limiter=None, jitter=0.0):
+                      rate_limiter=None, jitter=0.0, on_result=None):
     """
     One ESMTP session for a chunk ("shard") of a domain's address list.
     Returns a dict: email -> (bucket, reason, smtp_code, smtp_message)
     where bucket is "valid" | "invalid" | "unknown".
+    If on_result is given it is called as on_result(email, result) the moment each
+    address is settled, so results can be written out without waiting for the whole shard.
     Caller must already know the domain is not catch-all before calling this.
     """
     results = {}
+
+    def record(addr, result):
+        results[addr] = result
+        if on_result:
+            on_result(addr, result)
+
     try:
         server, _ = connect_any(mx_hosts, sender_domain, timeout, use_starttls)
     except Exception as exc:
         code, text = exc_details(exc)
         for e in emails:
-            results[e] = ("unknown", "could_not_complete_ehlo_handshake", code, text)
+            record(e, ("unknown", "could_not_complete_ehlo_handshake", code, text))
         return results
 
     def rcpt(addr):
@@ -475,16 +483,16 @@ def smtp_check_shard(mx_hosts, emails, sender, sender_domain, timeout, delay, us
                 server, _ = connect_any(mx_hosts, sender_domain, timeout, use_starttls)
                 code, msg, at_mail_from = rcpt(addr)
             except Exception as exc:
-                results[addr] = ("unknown", "connection_dropped_during_check") + exc_details(exc)
+                record(addr, ("unknown", "connection_dropped_during_check") + exc_details(exc))
                 continue
 
         if code is None:
-            results[addr] = ("unknown", "smtp_error", "", msg)
+            record(addr, ("unknown", "smtp_error", "", msg))
         elif at_mail_from:
             # The server refused our sender before it was even asked about the recipient.
-            results[addr] = ("unknown", "sender_address_rejected", code, "MAIL FROM rejected: " + msg)
+            record(addr, ("unknown", "sender_address_rejected", code, "MAIL FROM rejected: " + msg))
         else:
-            results[addr] = classify_rcpt(code, msg) + (code, msg)
+            record(addr, classify_rcpt(code, msg) + (code, msg))
 
     try:
         server.quit()
@@ -516,6 +524,7 @@ class ResultWriter:
         self._files = {}
         self._writers = {}
         self.counts = {"valid": 0, "invalid": 0, "unknown": 0}
+        self._lock = threading.Lock()  # SMTP worker threads write concurrently
 
         self._open("valid", valid_path, resume, track_done=True)
         self._open("invalid", invalid_path, resume, track_done=True)
@@ -553,9 +562,10 @@ class ResultWriter:
         row = [email, domain, status_or_reason]
         if bucket != "valid":
             row += [code, message]
-        self._writers[bucket].writerow(row + [role, disposable, risky])
-        self._files[bucket].flush()
-        self.counts[bucket] += 1
+        with self._lock:
+            self._writers[bucket].writerow(row + [role, disposable, risky])
+            self._files[bucket].flush()
+            self.counts[bucket] += 1
 
     def close(self):
         for f in self._files.values():
@@ -789,11 +799,40 @@ def main():
             """Run shards; emit results. Returns {domain: [emails]} held back for a greylist retry."""
             nonlocal policy_blocked
             held = {}
+            reported = set()
+            lock = threading.Lock()
+            total = sum(len(shard) for _, shard in task_list)
+            tally = {"valid": 0, "invalid": 0, "unknown": 0, "held": 0}
+
+            def handle(domain, email, result):
+                """Settle one address right away (called from worker threads)."""
+                nonlocal policy_blocked
+                status, reason, code, msg = result
+                with lock:
+                    if email in reported:
+                        return
+                    reported.add(email)
+                    if hold_greylisted and reason == "greylisted_or_temporary_failure":
+                        held.setdefault(domain, []).append(email)
+                        tally["held"] += 1
+                    else:
+                        if reason in ("rejected_by_policy_not_mailbox", "sender_address_rejected"):
+                            policy_blocked += 1
+                        emit(status, email, domain, reason, code, msg)
+                        tally[status] += 1
+                    n = len(reported)
+                    if n % 100 == 0 or n == total:
+                        logger.info(f"  {label}SMTP progress: {n}/{total} addresses checked "
+                                    f"(valid {tally['valid']}, invalid {tally['invalid']}, "
+                                    f"unknown {tally['unknown']}"
+                                    + (f", greylisted-held {tally['held']}" if hold_greylisted else "") + ")")
+
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 futures = {
                     pool.submit(
                         smtp_check_shard, domain_mx[domain], shard, args.sender, sender_domain,
                         args.timeout, args.delay, use_starttls, rate_limiter, args.jitter,
+                        lambda email, result, d=domain: handle(d, email, result),
                     ): (domain, shard)
                     for domain, shard in task_list
                 }
@@ -807,16 +846,10 @@ def main():
                     domain, shard = futures[fut]
                     done += 1
                     try:
-                        results = fut.result()
+                        fut.result()
                     except Exception as exc:
-                        results = {e: ("unknown", "checker_error", "", str(exc)) for e in shard}
-                    for email, (status, reason, code, msg) in results.items():
-                        if hold_greylisted and reason == "greylisted_or_temporary_failure":
-                            held.setdefault(domain, []).append(email)
-                            continue
-                        if reason in ("rejected_by_policy_not_mailbox", "sender_address_rejected"):
-                            policy_blocked += 1
-                        emit(status, email, domain, reason, code, msg)
+                        for e in shard:  # only addresses the shard didn't already report
+                            handle(domain, e, ("unknown", "checker_error", "", str(exc)))
                     logger.info(f"  [{done}/{len(task_list)} {label}connections] {domain} shard done "
                                 f"({len(shard)} addresses)")
             return held
