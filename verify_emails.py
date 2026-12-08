@@ -12,10 +12,17 @@ Pipeline (each stage only runs on emails that passed the previous one):
 
 Output (all three always written; role/disposable/risk flags on every row):
   valid.csv    - email, domain, status, role_based, disposable, risky_for_spreadsheet
-  invalid.csv  - email, domain, reason, role_based, disposable, risky_for_spreadsheet
-  unknown.csv  - email, domain, reason, role_based, disposable, risky_for_spreadsheet
+  invalid.csv  - email, domain, reason, smtp_code, smtp_message, role_based, disposable,
+                 risky_for_spreadsheet
+  unknown.csv  - same columns as invalid.csv
                  (couldn't be confirmed either way: catch-all domain, greylisting,
                  timeout, DNS lookup timed out, verification blocked, etc.)
+  smtp_code / smtp_message are the mail server's raw reply (e.g. 550 / "5.1.1 The email
+  account that you tried to reach does not exist..."); empty for syntax/DNS rejections.
+
+How a 5xx reply is judged: the enhanced status code (5.1.1 etc.) and message text decide,
+not just the 3-digit code. "550 5.1.1 user unknown" -> invalid, but "550 5.7.1 blocked by
+Spamhaus" -> unknown, since that is the server refusing *us*, not a missing mailbox.
 
 Notes on the flag columns:
   - role_based: local part looks like info@/admin@/sales@/noreply@ etc. Not a validity
@@ -261,6 +268,80 @@ def get_mx_hosts(domain, retries=2, retry_delay=1.0):
     return hosts
 
 
+# Enhanced status code (RFC 3463), e.g. "5.1.1" inside "550 5.1.1 User unknown".
+_ENHANCED_RE = re.compile(r"\b([245])\.(\d{1,3})\.(\d{1,3})\b")
+
+# A 5xx carrying one of these is the server refusing *us* (IP reputation, blocklist,
+# policy), not saying the mailbox is missing - so it's "unknown", never "invalid".
+_POLICY_HINTS = (
+    "spamhaus", "blocklist", "blacklist", "block list", "black list", "blocked",
+    "reputation", "policy", "not permitted", "not allowed", "access denied", "relay",
+    "rbl", "dnsbl", "spf", "dmarc", "authentication", "too many", "rate limit",
+    "try again later", "client host", "your ip", "banned",
+)
+_MAILBOX_GONE_HINTS = (
+    "does not exist", "doesn't exist", "no such user", "user unknown", "unknown user",
+    "recipient unknown", "unknown recipient", "invalid recipient", "recipient rejected",
+    "mailbox not found", "mailbox unavailable", "no mailbox", "address rejected",
+    "not a valid mailbox", "account disabled", "account has been disabled",
+    "inactive", "undeliverable", "user not found", "address not found",
+)
+
+
+def smtp_text(msg):
+    """Decode an smtplib reply message and collapse multi-line replies onto one line."""
+    if isinstance(msg, bytes):
+        msg = msg.decode("utf-8", errors="replace")
+    return " ".join(str(msg).split())
+
+
+def classify_rcpt(code, msg):
+    """
+    Map an RCPT TO reply to (bucket, reason). Uses the enhanced status code and message
+    text, not just the 3-digit code, because a bare 550 is used both for "no such mailbox"
+    and for "your IP is blocked" - and only the first one means the address is bad.
+    """
+    text = msg.lower()
+    m = _ENHANCED_RE.search(msg)
+    enh = (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+    if code in (250, 251):
+        return "valid", "smtp_accepted"
+    if 400 <= code < 500:
+        return "unknown", "greylisted_or_temporary_failure"
+    if not 500 <= code < 600:
+        return "unknown", "unexpected_reply"
+
+    if enh:
+        _, subject, detail = enh
+        if subject == 1 and detail in (7, 8):
+            return "unknown", "sender_address_rejected"      # about OUR MAIL FROM, not them
+        if subject == 1:
+            return "invalid", "mailbox_not_found"             # 5.1.x bad/unknown mailbox
+        if subject == 2 and detail == 1:
+            return "invalid", "mailbox_disabled"
+        if subject == 2 and detail == 2:
+            return "invalid", "mailbox_full"
+        if subject == 7:
+            return "unknown", "rejected_by_policy_not_mailbox"
+
+    if any(h in text for h in _POLICY_HINTS):
+        return "unknown", "rejected_by_policy_not_mailbox"
+    if any(h in text for h in _MAILBOX_GONE_HINTS) or code in (550, 551, 553):
+        return "invalid", "mailbox_not_found"
+    if code == 552:
+        return "invalid", "mailbox_full"
+    return "unknown", "rejected_reason_unclear"
+
+
+def exc_details(exc):
+    """(code, message) from an smtplib/socket exception, for the report columns."""
+    code = getattr(exc, "smtp_code", "")
+    raw = getattr(exc, "smtp_error", None)
+    text = smtp_text(raw) if raw is not None else f"{type(exc).__name__}: {exc}"
+    return code, text
+
+
 def random_probe_local_part():
     return "verify-probe-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
 
@@ -319,20 +400,23 @@ def probe_catch_all(domain, mx_hosts, sender, sender_domain, timeout, use_startt
     """
     One lightweight connection per domain: ask for a bogus address. If the server says
     250, the whole domain accepts everything at RCPT time and per-address checks are
-    meaningless. Returns True / False / None (couldn't even connect to check).
+    meaningless. Returns (is_catch_all, code, message); is_catch_all is True / False /
+    None (couldn't check - code/message say why).
     """
     try:
         server, _ = connect_any(mx_hosts, sender_domain, timeout, use_starttls)
-    except Exception:
-        return None
+    except Exception as exc:
+        return (None,) + exc_details(exc)
     try:
         if rate_limiter:
             rate_limiter.wait()
-        server.mail(sender)
-        code, _ = server.rcpt(f"{random_probe_local_part()}@{domain}")
-        return code == 250
-    except Exception:
-        return None
+        code, msg = server.mail(sender)
+        if code != 250:
+            return None, code, "MAIL FROM rejected: " + smtp_text(msg)
+        code, msg = server.rcpt(f"{random_probe_local_part()}@{domain}")
+        return code in (250, 251), code, smtp_text(msg)
+    except Exception as exc:
+        return (None,) + exc_details(exc)
     finally:
         try:
             server.quit()
@@ -344,30 +428,39 @@ def smtp_check_shard(mx_hosts, emails, sender, sender_domain, timeout, delay, us
                       rate_limiter=None, jitter=0.0):
     """
     One ESMTP session for a chunk ("shard") of a domain's address list.
-    Returns a dict: email -> ("valid" | "invalid" | "unknown", reason)
+    Returns a dict: email -> (bucket, reason, smtp_code, smtp_message)
+    where bucket is "valid" | "invalid" | "unknown".
     Caller must already know the domain is not catch-all before calling this.
     """
     results = {}
     try:
         server, _ = connect_any(mx_hosts, sender_domain, timeout, use_starttls)
-    except Exception:
+    except Exception as exc:
+        code, text = exc_details(exc)
         for e in emails:
-            results[e] = ("unknown", "could_not_complete_ehlo_handshake")
+            results[e] = ("unknown", "could_not_complete_ehlo_handshake", code, text)
         return results
 
     def rcpt(addr):
+        """Returns (code, message, rejected_at_mail_from)."""
         try:
-            server.mail(sender)
+            code, msg = server.mail(sender)
+            if code != 250:
+                try:
+                    server.rset()
+                except Exception:
+                    pass
+                return code, smtp_text(msg), True
             code, msg = server.rcpt(addr)
             try:
                 server.rset()
             except Exception:
                 pass
-            return code, msg
+            return code, smtp_text(msg), False
         except (smtplib.SMTPServerDisconnected, socket.error):
             raise
         except Exception as exc:
-            return None, str(exc)
+            return None, f"{type(exc).__name__}: {exc}", False
 
     for addr in emails:
         if delay or jitter:
@@ -375,26 +468,23 @@ def smtp_check_shard(mx_hosts, emails, sender, sender_domain, timeout, delay, us
         if rate_limiter:
             rate_limiter.wait()
         try:
-            code, msg = rcpt(addr)
+            code, msg, at_mail_from = rcpt(addr)
         except Exception:
             # connection dropped mid-shard; try one reconnect
             try:
                 server, _ = connect_any(mx_hosts, sender_domain, timeout, use_starttls)
-                code, msg = rcpt(addr)
-            except Exception:
-                results[addr] = ("unknown", "connection_dropped_during_check")
+                code, msg, at_mail_from = rcpt(addr)
+            except Exception as exc:
+                results[addr] = ("unknown", "connection_dropped_during_check") + exc_details(exc)
                 continue
 
         if code is None:
-            results[addr] = ("unknown", f"smtp_error: {msg}")
-        elif code == 250:
-            results[addr] = ("valid", "smtp_accepted")
-        elif code in (550, 551, 553):
-            results[addr] = ("invalid", "mailbox_not_found")
-        elif code in (450, 451, 452):
-            results[addr] = ("unknown", "greylisted_or_temporary_failure")
+            results[addr] = ("unknown", "smtp_error", "", msg)
+        elif at_mail_from:
+            # The server refused our sender before it was even asked about the recipient.
+            results[addr] = ("unknown", "sender_address_rejected", code, "MAIL FROM rejected: " + msg)
         else:
-            results[addr] = ("unknown", f"smtp_code_{code}")
+            results[addr] = classify_rcpt(code, msg) + (code, msg)
 
     try:
         server.quit()
@@ -412,7 +502,14 @@ class ResultWriter:
     unknown.csv rows are never treated as settled: they're always retried.
     """
 
-    HEADER = ["email", "domain", "status_or_reason", "role_based", "disposable", "risky_for_spreadsheet"]
+    FLAG_COLS = ["role_based", "disposable", "risky_for_spreadsheet"]
+    # valid.csv doesn't need the server reply (it's always a 250); invalid/unknown carry the
+    # raw SMTP code + message so every rejection can be audited.
+    HEADERS = {
+        "valid": ["email", "domain", "status_or_reason"] + FLAG_COLS,
+        "invalid": ["email", "domain", "status_or_reason", "smtp_code", "smtp_message"] + FLAG_COLS,
+        "unknown": ["email", "domain", "status_or_reason", "smtp_code", "smtp_message"] + FLAG_COLS,
+    }
 
     def __init__(self, valid_path, invalid_path, unknown_path, resume):
         self.done = set()
@@ -436,17 +533,27 @@ class ResultWriter:
                     if row:
                         self.done.add(row[0].lstrip("'").strip().lower())
 
+        header = self.HEADERS[bucket]
         mode = "a" if (resume and exists) else "w"
+        if mode == "a":
+            with open(path, "r", newline="", encoding="utf-8") as rf:
+                if next(csv.reader(rf), None) != header:
+                    raise SystemExit(
+                        f"{path} was written by an older version with different columns; "
+                        f"rename or delete it before using --resume.")
         f = open(path, mode, newline="", encoding="utf-8")
         writer = csv.writer(f)
         if mode == "w":
-            writer.writerow(self.HEADER)
+            writer.writerow(header)
             f.flush()
         self._files[bucket] = f
         self._writers[bucket] = writer
 
-    def write(self, bucket, email, domain, status_or_reason, role, disposable, risky):
-        self._writers[bucket].writerow([email, domain, status_or_reason, role, disposable, risky])
+    def write(self, bucket, email, domain, status_or_reason, code, message, role, disposable, risky):
+        row = [email, domain, status_or_reason]
+        if bucket != "valid":
+            row += [code, message]
+        self._writers[bucket].writerow(row + [role, disposable, risky])
         self._files[bucket].flush()
         self.counts[bucket] += 1
 
@@ -492,6 +599,9 @@ def main():
                      help="Extra random 0..N seconds added on top of --delay, so timing isn't perfectly uniform.")
     ap.add_argument("--max-rcpt-per-minute", type=int, default=None,
                      help="Global cap on RCPT attempts per minute across ALL connections combined (unlimited if unset).")
+    ap.add_argument("--greylist-retry-minutes", type=float, default=0,
+                     help="If >0, hold greylisted (4xx) addresses, wait this many minutes, and re-check them "
+                          "once. Most greylisting lifts after 5-15 minutes. Default 0 (no retry).")
     ap.add_argument("--limit", type=int, default=None, help="Only process the first N emails (for testing).")
     ap.add_argument("--no-starttls", action="store_true",
                      help="Skip opportunistic STARTTLS upgrade after EHLO and stay in plaintext.")
@@ -534,9 +644,9 @@ def main():
     if args.resume and writer.done:
         logger.info(f"Resuming: {len(writer.done)} emails already settled in a previous run will be skipped.")
 
-    def emit(bucket, email, domain, status_or_reason):
+    def emit(bucket, email, domain, status_or_reason, code="", message=""):
         role, disposable, risky = classify_flags(email, disposable_domains)
-        writer.write(bucket, email, domain, status_or_reason, role, disposable, risky)
+        writer.write(bucket, email, domain, status_or_reason, code, message, role, disposable, risky)
 
     # ---- Load + dedupe + syntax check ----
     seen = set()
@@ -550,6 +660,10 @@ def main():
                 continue
             email = extract_email(line)
             if not email:
+                # No "@" at all - report it rather than silently dropping the line.
+                if line.lower() not in seen:
+                    seen.add(line.lower())
+                    emit("invalid", line, "", "invalid_syntax")
                 continue
             key = email.lower()
             if key in seen:
@@ -649,14 +763,15 @@ def main():
         for domain, emails in probe_domains.items():
             if domain not in catch_all_status:
                 continue  # probing didn't finish (runtime budget) - leave unprocessed for next --resume
-            catch_all = catch_all_status[domain]
+            catch_all, probe_code, probe_msg = catch_all_status[domain]
             if catch_all is None:
                 for e in emails:
-                    emit("unknown", e, domain, "could_not_complete_ehlo_handshake")
+                    emit("unknown", e, domain, "could_not_complete_ehlo_handshake", probe_code, probe_msg)
                 continue
             if catch_all:
+                note = f"server accepted a random made-up address: {probe_msg}"
                 for e in emails:
-                    emit("unknown", e, domain, "catch_all_domain_cannot_verify_mailbox")
+                    emit("unknown", e, domain, "catch_all_domain_cannot_verify_mailbox", probe_code, note)
                 continue
 
             shard_count = min(args.max_conn_per_domain, max(1, len(emails) // args.min_per_connection))
@@ -668,22 +783,25 @@ def main():
         logger.info(f"Running SMTP checks: {len(tasks)} connection(s) across "
                     f"{len({d for d, _ in tasks})} domains ({total_smtp_emails} addresses)...")
 
-        if budget.expired():
-            logger.warning("Max runtime reached before SMTP checks could start; rerun with --resume.")
-        else:
+        policy_blocked = 0
+
+        def run_smtp_tasks(task_list, label, hold_greylisted):
+            """Run shards; emit results. Returns {domain: [emails]} held back for a greylist retry."""
+            nonlocal policy_blocked
+            held = {}
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
                 futures = {
                     pool.submit(
                         smtp_check_shard, domain_mx[domain], shard, args.sender, sender_domain,
                         args.timeout, args.delay, use_starttls, rate_limiter, args.jitter,
                     ): (domain, shard)
-                    for domain, shard in tasks
+                    for domain, shard in task_list
                 }
                 done = 0
                 for fut in as_completed(futures):
                     if budget.expired():
                         cancel_pending(futures)
-                        logger.warning(f"Max runtime reached after {done}/{len(tasks)} connections; "
+                        logger.warning(f"Max runtime reached after {done}/{len(task_list)} {label}connections; "
                                        "remaining addresses left for the next --resume run.")
                         break
                     domain, shard = futures[fut]
@@ -691,10 +809,41 @@ def main():
                     try:
                         results = fut.result()
                     except Exception as exc:
-                        results = {e: ("unknown", f"checker_error: {exc}") for e in shard}
-                    for email, (status, reason) in results.items():
-                        emit(status, email, domain, reason)
-                    logger.info(f"  [{done}/{len(tasks)} connections] {domain} shard done ({len(shard)} addresses)")
+                        results = {e: ("unknown", "checker_error", "", str(exc)) for e in shard}
+                    for email, (status, reason, code, msg) in results.items():
+                        if hold_greylisted and reason == "greylisted_or_temporary_failure":
+                            held.setdefault(domain, []).append(email)
+                            continue
+                        if reason in ("rejected_by_policy_not_mailbox", "sender_address_rejected"):
+                            policy_blocked += 1
+                        emit(status, email, domain, reason, code, msg)
+                    logger.info(f"  [{done}/{len(task_list)} {label}connections] {domain} shard done "
+                                f"({len(shard)} addresses)")
+            return held
+
+        if budget.expired():
+            logger.warning("Max runtime reached before SMTP checks could start; rerun with --resume.")
+        else:
+            held = run_smtp_tasks(tasks, "", hold_greylisted=args.greylist_retry_minutes > 0)
+            if held:
+                n_held = sum(len(v) for v in held.values())
+                logger.info(f"{n_held} addresses were greylisted (temporary 4xx). Waiting "
+                            f"{args.greylist_retry_minutes:g} min before one retry, as greylisting servers expect...")
+                wait_until = time.monotonic() + args.greylist_retry_minutes * 60
+                while time.monotonic() < wait_until and not budget.expired():
+                    time.sleep(min(5, max(0.0, wait_until - time.monotonic())))
+                if budget.expired():
+                    for domain, emails in held.items():
+                        for e in emails:
+                            emit("unknown", e, domain, "greylisted_or_temporary_failure", "",
+                                 "retry skipped: max runtime reached")
+                else:
+                    run_smtp_tasks(list(held.items()), "retry ", hold_greylisted=False)
+
+        if policy_blocked:
+            logger.warning(f"{policy_blocked} addresses were refused for policy/reputation reasons (not because "
+                           "the mailbox is missing). Check unknown.csv smtp_message - your IP or --sender "
+                           "domain may be blocklisted, or you are going too fast.")
 
     writer.close()
 

@@ -20,6 +20,7 @@ The script runs three stages, each only checking what survived the previous one:
 - [Output files](#output-files)
 - [Sample run](#sample-run)
 - [All options](#all-options)
+- [Recommended workflow for a clean list](#recommended-workflow-for-a-clean-list)
 - [Recipes](#recipes)
 - [Running on a VPS](#running-on-a-vps)
 - [Limitations — read this](#limitations-read-this)
@@ -58,9 +59,12 @@ fine, the script extracts the address.
 | MX/domain | DNS lookup timed out repeatedly | `unknown` (retry later, not a dead domain) |
 | MX/domain only (no `--smtp`) | domain accepts mail | `valid` (`valid_domain_mx_only`) |
 | SMTP | server returns 250 | `valid` (`smtp_accepted`) |
-| SMTP | server returns 550/551/553 | `invalid` (`mailbox_not_found`) |
+| SMTP | 5xx with 5.1.x, or "user unknown"/"does not exist" text, or bare 550/551/553 | `invalid` (`mailbox_not_found`) |
+| SMTP | 5.2.1 / 5.2.2 | `invalid` (`mailbox_disabled` / `mailbox_full`) |
+| SMTP | 5xx with 5.7.x or blocklist/policy text (Spamhaus, "blocked", "reputation"...) | `unknown` (`rejected_by_policy_not_mailbox`) — the server refused *you*, not the mailbox |
+| SMTP | MAIL FROM rejected, or 5.1.7/5.1.8 | `unknown` (`sender_address_rejected`) — fix your `--sender` |
 | SMTP | domain is catch-all (accepts everything) | `unknown` — can't verify a specific mailbox |
-| SMTP | 450/451/452 (greylisted), timeout, connection refused | `unknown` |
+| SMTP | 4xx (greylisted), timeout, connection refused | `unknown` (retried once if `--greylist-retry-minutes` is set) |
 | SMTP | known-unverifiable provider (Outlook/Hotmail/iCloud etc.) | `unknown`, skipped without probing |
 
 `unknown` is a real, distinct outcome — it means "we genuinely couldn't tell," not "probably
@@ -68,11 +72,17 @@ bad." Don't treat it the same as `invalid`.
 
 ## Output files
 
-Three CSVs, always written, sharing the same columns:
+Three CSVs, always written:
 
 ```
-email, domain, status_or_reason, role_based, disposable, risky_for_spreadsheet
+valid.csv:            email, domain, status_or_reason, role_based, disposable, risky_for_spreadsheet
+invalid/unknown.csv:  email, domain, status_or_reason, smtp_code, smtp_message, role_based, disposable, risky_for_spreadsheet
 ```
+
+`smtp_code` / `smtp_message` are the receiving server's raw reply (e.g. `550` /
+`5.1.1 The email account that you tried to reach does not exist...`), so every rejection can
+be audited. They're empty for syntax and DNS rejections, which never reached a mail server.
+valid.csv doesn't carry them — a valid row is always a 250.
 
 - **valid.csv** — safe to send to (`valid_domain_mx_only` or `smtp_accepted`)
 - **invalid.csv** — don't send (`invalid_syntax`, `no_mail_server_for_domain`,
@@ -139,17 +149,17 @@ sales@example.org,example.org,smtp_accepted,True,False,False
 `invalid.csv`:
 
 ```
-email,domain,status_or_reason,role_based,disposable,risky_for_spreadsheet
-not-an-email,,invalid_syntax,False,False,False
-john@totally-made-up-domain-xyz123.com,totally-made-up-domain-xyz123.com,no_mail_server_for_domain,False,False,False
+email,domain,status_or_reason,smtp_code,smtp_message,role_based,disposable,risky_for_spreadsheet
+not-an-email,,invalid_syntax,,,False,False,False
+john@totally-made-up-domain-xyz123.com,totally-made-up-domain-xyz123.com,no_mail_server_for_domain,,,False,False,False
 ```
 
 `unknown.csv`:
 
 ```
-email,domain,status_or_reason,role_based,disposable,risky_for_spreadsheet
-random123@mailinator.com,mailinator.com,catch_all_domain_cannot_verify_mailbox,False,True,False
-+weird@example.com,example.com,greylisted_or_temporary_failure,False,False,True
+email,domain,status_or_reason,smtp_code,smtp_message,role_based,disposable,risky_for_spreadsheet
+random123@mailinator.com,mailinator.com,catch_all_domain_cannot_verify_mailbox,250,server accepted a random made-up address: OK,False,True,False
++weird@example.com,example.com,greylisted_or_temporary_failure,451,4.7.1 Greylisted, please try again later,False,False,True
 ```
 
 `summary.json`:
@@ -197,6 +207,8 @@ A few things to notice in that output:
                                isn't perfectly uniform.
 --max-rcpt-per-minute N       Global cap on RCPT attempts per minute across ALL connections
                                combined (unlimited if unset).
+--greylist-retry-minutes N    Hold greylisted (4xx) addresses, wait N minutes, re-check them
+                               once (default 0 = off). 10 is a good value.
 
 --resume                      Skip emails already settled (valid/invalid) from a previous
                                run's output files; unknowns are always retried.
@@ -216,6 +228,28 @@ A few things to notice in that output:
 ```
 
 Run `python verify_emails.py --help` for this same list from the script itself.
+
+## Recommended workflow for a clean list
+
+1. **Full SMTP run, slow pace, greylist retry on.** Do it from a machine with port 25 open and
+   a `--sender` on a domain you own that has SPF/DMARC set up (a fake or free-mail sender gets
+   more `sender_address_rejected` / policy refusals):
+   ```bash
+   python verify_emails.py --input emails.txt --smtp --sender you@yourdomain.com      --workers 5 --delay 1 --jitter 0.5 --max-rcpt-per-minute 30      --greylist-retry-minutes 10 --resume --log-file run.log
+   ```
+2. **Send list = `valid.csv` only**, minus rows with `disposable=True` and (for marketing)
+   `role_based=True`.
+3. **Delete everything in `invalid.csv`.** Check its `smtp_code`/`smtp_message` if in doubt.
+4. **`unknown.csv`** — sort by `status_or_reason`:
+   - `greylisted_or_temporary_failure`, `could_not_complete_ehlo_handshake`, timeouts: re-run
+     later with `--resume` (unknowns are always retried).
+   - `rejected_by_policy_not_mailbox` in bulk: your IP/sender is being blocked — slow down or
+     fix sender reputation, don't treat these as bad addresses.
+   - `catch_all_domain_cannot_verify_mailbox`, `provider_blocks_verification_skipped`: no SMTP
+     probe can resolve these. Put them through a paid verifier, or send to them in small
+     batches via your ESP and drop whatever hard-bounces.
+5. **After every real send**, add hard bounces and complaints to a suppression list. That
+   real-world bounce data is the only thing that's ever 100% accurate.
 
 ## Recipes
 
